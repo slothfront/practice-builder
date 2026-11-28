@@ -24,6 +24,7 @@
 }
 
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; margin: 0; padding: 0; }
+html { overscroll-behavior-y: none; }   /* ブラウザの引っぱり更新を止め、アプリの「引っぱって更新」を使う */
 
 body {
   font-family: 'Space Grotesk', 'Noto Sans JP', sans-serif;
@@ -2469,7 +2470,7 @@ function renderModal() {
     alts = sortSatoFirst(alts);
     const remaining = countRemainingAlternatives(orig.id, state.menu, state.filters, [...(m.excluded||[]), ...alts.map(a=>a.id)]);
     return `
-      <div class="modal-bg" data-close-modal="1">
+      <div class="modal-bg" data-close-modal="1" data-noptr>
         <div class="modal" data-no-close="1">
           <div class="modal-header">
             <div>
@@ -2531,7 +2532,7 @@ function renderModal() {
     pool = sortSatoFirst(pool).slice(0, 60);
     const genreOpts = ['', ...GENRES].map(g => `<option value="${g}" ${filterGenre===g?'selected':''}>${g || '全ジャンル'}</option>`).join('');
     return `
-      <div class="modal-bg" data-close-modal="1">
+      <div class="modal-bg" data-close-modal="1" data-noptr>
         <div class="modal" data-no-close="1">
           <div class="modal-header">
             <div>
@@ -2581,7 +2582,7 @@ function renderModal() {
       String(now.getMonth() + 1).padStart(2,'0') + '-' +
       String(now.getDate()).padStart(2,'0') + ' 練習';
     return `
-      <div class="modal-bg" data-close-modal="1">
+      <div class="modal-bg" data-close-modal="1" data-noptr>
         <div class="modal" data-no-close="1">
           <div class="modal-header">
             <div>
@@ -3217,6 +3218,95 @@ function attachListeners() {
     };
   });
 }
+
+// ========== 戻る（2026-11-29）==========
+// 戻る（2026-11-29）：画面（HOME・EDITOR・FAVS・LIBRARY・おまかせ条件・自分で選ぶ・履歴とその詳細・オリジナル作成）と小窓（別案・追加・履歴に保存）が
+// 変わるたびに履歴を1つ積み、端末の「戻る」で小窓を閉じ・1つ前の画面へ。最初の画面（HOME）で押すと普通にアプリを閉じる。
+// ← BACK・×・差し替えなどで1つ前と同じ画面に戻ったときは、積まずに履歴を1つ戻す
+let navSkip = false, navLater = false, navTyping = false;
+function navKey() {
+  const m = state.modal;
+  return { pb: 1, v: state.view,
+    h: state.view === 'history-detail' ? state.viewingHistoryId : null,
+    g: state.view === 'manual-pick' ? state.manual.selectedGenre : null,
+    m: m ? m.type : null, mi: m ? (m.type === 'alt' ? m.idx : m.type === 'add' ? m.insertAt : null) : null };
+}
+function navSame(a, b) { return !!(a && b && a.v === b.v && a.h === b.h && a.g === b.g && a.m === b.m && a.mi === b.mi); }
+function navSync() {
+  if (navSkip) { navLater = true; return; }
+  const k = navKey(), s = history.state && history.state.pb ? history.state : null;
+  if (navSame(k, s)) return;
+  navTyping = false;
+  if (s && navSame(k, s.b)) { navSkip = true; history.back(); return; }
+  k.b = s ? Object.assign({}, s, { b: null }) : null;
+  history.pushState(k, '');
+}
+history.replaceState(Object.assign(navKey(), { b: null }), '');
+document.addEventListener('click', () => setTimeout(navSync, 0), true);
+// オリジナルドリル作成・履歴に保存の入力欄に打ったら「入力中」
+document.addEventListener('input', () => { if (state.view === 'custom-form' || (state.modal && state.modal.type === 'save-history')) navTyping = true; }, true);
+window.addEventListener('popstate', e => {
+  if (navSkip) { navSkip = false; if (navLater) { navLater = false; navSync(); } return; }
+  const s = e.state; if (!s || !s.pb) return;
+  // オリジナルドリルを打ちかけのまま離れるときは聞く（やめたらその画面に残る）
+  if (navTyping && state.view === 'custom-form' && s.v !== 'custom-form' && !confirm('入力中の内容が消えます。中断しますか？')) {
+    history.pushState(Object.assign(navKey(), { b: Object.assign({}, s, { b: null }) }), ''); return;
+  }
+  const moved = s.v !== state.view, m = state.modal;
+  state.view = s.v;
+  if (s.h) state.viewingHistoryId = s.h;
+  if (s.g) state.manual.selectedGenre = s.g;
+  if (!s.m) state.modal = null;
+  else if (!m || m.type !== s.m) state.modal = s.m === 'alt' ? { type: 'alt', idx: s.mi, excluded: [], expandedAltId: null }
+    : s.m === 'add' ? { type: 'add', insertAt: s.mi, query: '', genre: '', expandedAltId: null } : { type: 'save-history' };
+  if (moved) state.expandedId = null;
+  navTyping = false;
+  render(); if (moved) window.scrollTo(0, 0);
+});
+
+// ========== 引っぱって更新（2026-11-29）＝アプリの新しい版があれば入れ替えて開き直す（記録は端末に残る） ==========
+// 引っぱって更新（2026-11-29 本人「スマホの『戻る』と『更新』の操作を設定して」）
+// いちばん上で指を下へ引くと「離すと更新」→離すと onRefresh()。入力欄の上・2本指・横スワイプでは動かない。
+// ブラウザ自身の引っぱり更新とぶつからないよう、CSSで html { overscroll-behavior-y: none; } にしておく
+function pullToRefresh(onRefresh) {
+  const TH = 80, bar = document.createElement('div');
+  bar.setAttribute('aria-hidden', 'true');
+  bar.style.cssText = 'position:fixed;left:50%;top:0;z-index:9999;transform:translate(-50%,-60px);padding:8px 16px;border-radius:0 0 12px 12px;' +
+    'background:rgba(30,30,30,.86);color:#fff;font:600 13px/1.4 system-ui,sans-serif;letter-spacing:.04em;pointer-events:none;opacity:0;transition:none;' +
+    'padding-top:calc(8px + env(safe-area-inset-top,0px))';
+  document.body.appendChild(bar);
+  let y0 = null, x0 = 0, dy = 0, busy = false;
+  const reset = () => { bar.style.transition = 'transform .2s, opacity .2s'; bar.style.transform = 'translate(-50%,-60px)'; bar.style.opacity = '0'; };
+  addEventListener('touchstart', e => {
+    const t = e.target;
+    y0 = (!busy && e.touches.length === 1 && (document.scrollingElement || document.documentElement).scrollTop <= 0 &&
+      !(t.closest && t.closest('input,textarea,select,[contenteditable],[data-noptr]'))) ? e.touches[0].clientY : null;
+    x0 = e.touches[0].clientX; dy = 0; bar.style.transition = 'none';
+  }, { passive: true });
+  addEventListener('touchmove', e => {
+    if (y0 === null) return;
+    dy = e.touches[0].clientY - y0;
+    if (Math.abs(e.touches[0].clientX - x0) > Math.abs(dy)) { y0 = null; reset(); return; }   // 横に動かしたら引っぱりではない
+    if (dy <= 0) { bar.style.opacity = '0'; return; }
+    bar.textContent = dy > TH ? '↻ 離すと更新' : '↓ 引っぱって更新';
+    bar.style.transform = 'translate(-50%,' + (Math.min(dy, TH + 40) * 0.6 - 60) + 'px)';
+    bar.style.opacity = String(Math.min(1, dy / TH));
+  }, { passive: true });
+  addEventListener('touchend', () => {
+    if (y0 !== null && dy > TH) {
+      busy = true; bar.textContent = '更新しています…';
+      Promise.resolve().then(onRefresh).catch(() => {}).then(() => { busy = false; reset(); });
+    } else reset();
+    y0 = null; dy = 0;
+  });
+}
+pullToRefresh(() => {
+  // 打ちかけの入力（オリジナルドリル・履歴に保存）や、保存していない振り返りがあれば先に聞く
+  const unsaved = navTyping || JSON.stringify(state.history) !== JSON.stringify(loadHistory());
+  if (unsaved && !confirm('入力中の内容が消えます。更新しますか？')) return;
+  return Promise.resolve(navigator.serviceWorker && navigator.serviceWorker.getRegistration())
+    .then(r => r && r.update()).catch(() => {}).then(() => location.reload());
+});
 
 // ========== 起動 ==========
 state.customDrills = loadCustomDrills();
